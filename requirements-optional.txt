@@ -1,0 +1,6 @@
+# Each line unlocks extra abilities. Install only what you need.
+pillow-heif>=0.18      # HEIC / HEIF photos (iPhone)
+rawpy>=0.21            # camera RAW photos
+pdf2docx>=0.5.8        # alternative PDF -> Word engine (GPL/AGPL: see THIRD_PARTY_NOTICES.md)
+rembg>=2.0.60          # AI background removal (downloads a model once)
+onnxruntime>=1.17

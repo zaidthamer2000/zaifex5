@@ -1,0 +1,16 @@
+# Everything ZAIDEX needs - all installable with pip, no other programs (Python 3.10+).
+Pillow>=11.3
+pypdfium2>=5.0       # PDF Studio uses its page-object API
+pikepdf>=9.0
+pdfplumber>=0.11
+python-docx>=1.1
+reportlab>=4.0
+openpyxl>=3.1
+python-pptx>=1.0
+markdown-it-py>=3.0
+beautifulsoup4>=4.12
+lxml>=5.0
+imageio-ffmpeg>=0.5     # contains FFmpeg
+py7zr>=0.21
+PySide6>=6.6            # the window
+faster-whisper>=1.0     # speech to text (bundled; the model is bundled or downloaded from inside the program)
