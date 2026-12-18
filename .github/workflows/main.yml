@@ -1,0 +1,178 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install Tesseract (the only external engine; the installer bundles it)
+        shell: powershell
+        run: |
+          choco install tesseract -y --no-progress
+          echo "C:\Program Files\Tesseract-OCR" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Download Arabic OCR data (also tests the real downloader)
+        run: python -m zaidex ocr-lang ara eng
+      - name: Show detected components
+        run: python -m zaidex doctor
+      - name: "Phase 3 - real speech: download a model, speak with Windows' own voice, transcribe"
+        if: matrix.python-version == '3.12'
+        shell: powershell
+        run: |
+          python -m zaidex model tiny
+          if ($LASTEXITCODE -ne 0) { throw "model download failed (exit $LASTEXITCODE)" }
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $s.SetOutputToWaveFile("$PWD\speech.wav")
+          $s.Speak("Hello world. This is a test of ZAIDEX speech recognition.")
+          $s.Dispose()
+          python -m zaidex transcribe speech.wav --to srt --model tiny --language en
+          if ($LASTEXITCODE -ne 0) { throw "transcribe failed (exit $LASTEXITCODE) - the message above says why" }
+          if (-not (Test-Path speech.srt)) { Get-ChildItem | Format-Table Name; throw "transcribe reported success but wrote no speech.srt" }
+          $srt = Get-Content speech.srt -Raw
+          Write-Host $srt
+          if ($srt -notmatch "(?i)hello" -or $srt -notmatch "(?i)test") { throw "speech recognition did not hear the sentence" }
+          if ($srt -notmatch "-->") { throw "no timing in the SRT" }
+      - name: "Phase 3 - real Arabic OCR: write Arabic with ZAIDEX, render it, read it back"
+        if: matrix.python-version == '3.12'
+        shell: powershell
+        run: |
+          # The Arabic is written as \\u escapes: PowerShell reads this script as ANSI and would break UTF-8 letters.
+          @'
+          text = "# \u062a\u0642\u0631\u064a\u0631 \u0627\u0644\u0645\u0628\u064a\u0639\u0627\u062a\n\n\u0647\u0630\u0647 \u0641\u0642\u0631\u0629 \u0639\u0631\u0628\u064a\u0629 \u0644\u0644\u062a\u062c\u0631\u0628\u0629 \u0641\u064a \u0645\u0634\u0631\u0648\u0639 \u0632\u0627\u064a\u062f\u0643\u0633.\n"
+          open("ar.md", "w", encoding="utf-8").write(text)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "could not write the Arabic sample" }
+          python -m zaidex convert ar.md --to pdf
+          if ($LASTEXITCODE -ne 0) { throw "md to pdf failed" }
+          python -m zaidex convert ar.pdf --to png
+          if ($LASTEXITCODE -ne 0) { throw "pdf to png failed" }
+          python -m zaidex ocr ar.png --to txt --lang ara+eng
+          if ($LASTEXITCODE -ne 0) { throw "Arabic OCR failed (exit $LASTEXITCODE) - the message above says why" }
+          $text = Get-Content ar_ocr.txt -Raw -Encoding UTF8
+          Write-Host $text
+          if (([regex]::Matches($text, "[\u0600-\u06FF]")).Count -lt 10) { throw "Arabic OCR returned too few Arabic letters" }
+      - name: Run all tests (includes the real Qt window, headless)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          ZAIDEX_SHOT_DIR: screenshots
+        run: python -m unittest discover -s tests -v
+      - name: Window logic tests (they run on a Qt stand-in, so they need their own process)
+        env:
+          ZAIDEX_STUB_TESTS: "1"
+        run: python -m unittest discover -s tests -p "test_gui_*.py" -v
+      - name: "Keep the window screenshots - dark, light and Arabic"
+        if: always() && matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-screenshots
+          path: screenshots/
+          if-no-files-found: ignore
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr fonts-dejavu-core libegl1 libxkbcommon0 libdbus-1-3 libgl1
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Arabic OCR data (tessdata_best, through the program's own downloader)
+        run: python -m zaidex ocr-lang ara eng
+      - run: python -m unittest discover -s tests -v
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - name: Window logic tests (they run on a Qt stand-in, so they need their own process)
+        run: python -m unittest discover -s tests -p "test_gui_*.py" -v
+        env:
+          ZAIDEX_STUB_TESTS: "1"
+
+  build-windows:
+    needs: test-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Bundle Tesseract with Arabic + English data into the program
+        shell: powershell
+        run: |
+          choco install tesseract -y --no-progress
+          New-Item -ItemType Directory -Force tools\tesseract | Out-Null
+          Copy-Item "C:\Program Files\Tesseract-OCR\*" tools\tesseract -Recurse -Force
+          Invoke-WebRequest "https://github.com/tesseract-ocr/tessdata_best/raw/main/ara.traineddata" -OutFile "tools\tesseract\tessdata\ara.traineddata"
+          Get-ChildItem tools\tesseract\tessdata | Select-Object Name, Length
+      - name: Bundle the speech model (small by default, set WHISPER_BUNDLE to change)
+        env:
+          WHISPER_BUNDLE: small
+        run: python -m zaidex model $env:WHISPER_BUNDLE --dest tools/models/whisper
+      - run: python packaging/make_assets.py
+      - run: pyinstaller packaging/zaidex.spec --noconfirm --clean
+      - name: Smoke test the built program on a machine WITHOUT any of our tools on PATH
+        shell: powershell
+        run: |
+          # Make the test pictures FIRST: the next line removes Python (and everything else of ours) from PATH.
+          python -c "from PIL import Image; Image.new('RGB',(64,64),(200,80,20)).save('smoke.png')"
+          if ($LASTEXITCODE -ne 0) { throw "could not make the test picture" }
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          function Invoke-ZaidexCli {
+            & .\dist\ZAIDEX\zaidex-cli.exe @args
+            if ($LASTEXITCODE -ne 0) { throw "zaidex-cli $args failed (exit $LASTEXITCODE) - the message above says why" }
+          }
+          Invoke-ZaidexCli doctor
+          Invoke-ZaidexCli convert smoke.png --to webp
+          if (-not (Test-Path smoke.webp)) { throw "image conversion failed" }
+          Invoke-ZaidexCli convert smoke.png --to pdf
+          Invoke-ZaidexCli convert smoke.pdf --to docx
+          if (-not (Test-Path smoke.docx)) { throw "pdf to word failed" }
+          Invoke-ZaidexCli convert smoke.docx --to pdf --out out
+          Invoke-ZaidexCli compress smoke.png --size 2KB
+          Write-Host "Phase 3 - bundled speech model, no download, no PATH:"
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $s.SetOutputToWaveFile("$PWD\speech.wav")
+          $s.Speak("Hello world. This is a test of ZAIDEX speech recognition.")
+          $s.Dispose()
+          Invoke-ZaidexCli transcribe speech.wav --to srt --model small --language en
+          if (-not (Test-Path speech.srt)) { Get-ChildItem | Format-Table Name; throw "no speech.srt was written" }
+          Write-Host (Get-Content speech.srt -Raw)
+          if ((Get-Content speech.srt -Raw) -notmatch "(?i)hello") { throw "bundled speech engine did not hear the sentence" }
+          Invoke-ZaidexCli pdf delete smoke.pdf --pages 1
+          Invoke-ZaidexCli doctor | Select-String "speech"
+          Write-Host "FFmpeg path check:"
+          Invoke-ZaidexCli doctor | Select-String "FFmpeg"
+      - name: Build installer
+        shell: powershell
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZAIDEX-windows
+          path: |
+            dist/ZAIDEX-Setup-*.exe
+            dist/ZAIDEX/
